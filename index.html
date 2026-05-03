@@ -1,0 +1,461 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+const InfluenzSimulation = () => {
+  const canvasRef = useRef(null);
+  
+  // States für die Benutzeroberfläche
+  const [rodCharge, setRodCharge] = useState(-1); // -1: Negativ, 0: Neutral, 1: Positiv
+  const [distance, setDistance] = useState(0); // 0: Weit weg, 1: Sehr nah
+
+  // Mutable state für die Animation (Elektronenpositionen, aktueller Winkel etc.)
+  const animState = useRef({
+    influence: 0,
+    angle: 0,
+    electrons: []
+  });
+
+  // Definition der logischen Positionen für 19 Elektronen in 3 Zuständen (Neutral, Raufgezogen, Runtergedrückt)
+  // t: 'd' (Disc/Kopf), 's' (Stem/Stab), 'p' (Pointer/Zeiger)
+  // v: Positionswert (x für Disc, y für Stem, radius für Pointer)
+  const electronStates = [
+    // Top Disc (Kopf) - Bei U wandern nun ALLE Elektronen hierhin (verteilt von x=200 bis x=300)
+    { N: {t:'d', v:210}, U: {t:'d', v:200}, D: {t:'s', v:270} },
+    { N: {t:'d', v:230}, U: {t:'d', v:205}, D: {t:'s', v:290} },
+    { N: {t:'d', v:250}, U: {t:'d', v:211}, D: {t:'s', v:310} },
+    { N: {t:'d', v:270}, U: {t:'d', v:216}, D: {t:'s', v:330} },
+    { N: {t:'d', v:290}, U: {t:'d', v:222}, D: {t:'s', v:350} },
+    
+    // Upper Stem (Oberer Stab)
+    { N: {t:'s', v:140}, U: {t:'d', v:228}, D: {t:'p', v:20} },
+    { N: {t:'s', v:170}, U: {t:'d', v:233}, D: {t:'p', v:50} },
+    { N: {t:'s', v:200}, U: {t:'d', v:239}, D: {t:'p', v:80} },
+    { N: {t:'s', v:230}, U: {t:'d', v:244}, D: {t:'p', v:110} },
+    
+    // Lower Stem (Unterer Stab)
+    { N: {t:'s', v:280}, U: {t:'d', v:250}, D: {t:'s', v:260} },
+    { N: {t:'s', v:300}, U: {t:'d', v:256}, D: {t:'s', v:280} },
+    { N: {t:'s', v:320}, U: {t:'d', v:261}, D: {t:'s', v:300} },
+    { N: {t:'s', v:340}, U: {t:'d', v:267}, D: {t:'s', v:320} },
+    
+    // Pointer Upper (Zeiger oben - der kurze Teil)
+    { N: {t:'p', v:-50}, U: {t:'d', v:272}, D: {t:'p', v:40} },
+    { N: {t:'p', v:-30}, U: {t:'d', v:278}, D: {t:'p', v:70} },
+    { N: {t:'p', v:-10}, U: {t:'d', v:283}, D: {t:'p', v:100} },
+    
+    // Pointer Lower (Zeiger unten - der lange Teil)
+    { N: {t:'p', v:30},  U: {t:'d', v:289}, D: {t:'p', v:35} },
+    { N: {t:'p', v:60},  U: {t:'d', v:294}, D: {t:'p', v:65} },
+    { N: {t:'p', v:90},  U: {t:'d', v:300}, D: {t:'p', v:95} },
+    { N: {t:'p', v:120}, U: {t:'d', v:300}, D: {t:'p', v:125} }
+  ];
+
+  // Initialisierung der Elektronen
+  useEffect(() => {
+    // Falls sich die Anzahl ändert (z.B. beim Neuladen), neu initialisieren
+    if (animState.current.electrons.length !== electronStates.length || typeof animState.current.electrons[0].currentT === 'undefined') {
+      animState.current.electrons = electronStates.map(st => ({
+        currentT: 0,
+        ...getScreenCoord(st.N, 0)
+      }));
+    }
+  }, []);
+
+  // Hilfsfunktion zur Umrechnung von logischen in Bildschirm-Koordinaten
+  const getScreenCoord = (state, angle) => {
+    const pivotY = 240;
+    if (state.t === 'd') return { x: state.v, y: 110 };
+    if (state.t === 's') return { x: 250, y: state.v };
+    if (state.t === 'p') {
+      return { 
+        x: 250 + state.v * Math.sin(angle), 
+        y: pivotY + state.v * Math.cos(angle) 
+      };
+    }
+    return { x: 250, y: 250 };
+  };
+
+  // Topologisches Routing: Berechnet Wegpunkte entlang des Metalls
+  const getRouteStates = (stateA, stateB) => {
+    const route = [stateA];
+    if (stateA.t !== stateB.t) {
+      if ((stateA.t === 'd' && stateB.t === 's') || (stateA.t === 's' && stateB.t === 'd')) {
+        route.push({t: 's', v: 110}); // Abzweigung Teller/Stab
+      } 
+      else if ((stateA.t === 's' && stateB.t === 'p') || (stateA.t === 'p' && stateB.t === 's')) {
+        route.push({t: 's', v: 240}); // Abzweigung Stab/Zeiger (Pivot)
+      }
+      else if ((stateA.t === 'd' && stateB.t === 'p') || (stateA.t === 'p' && stateB.t === 'd')) {
+        if (stateA.t === 'd') {
+          route.push({t: 's', v: 110});
+          route.push({t: 's', v: 240});
+        } else {
+          route.push({t: 's', v: 240});
+          route.push({t: 's', v: 110});
+        }
+      }
+    }
+    route.push(stateB);
+    return route;
+  };
+
+  // Fährt eine definierte Route (Liniensegmente) exakt ab (t = 0 bis 1)
+  const getPointAlongPath = (coords, t) => {
+    let totalDist = 0;
+    const dists = [];
+    for (let i = 0; i < coords.length - 1; i++) {
+      const dx = coords[i+1].x - coords[i].x;
+      const dy = coords[i+1].y - coords[i].y;
+      const d = Math.sqrt(dx*dx + dy*dy);
+      dists.push(d);
+      totalDist += d;
+    }
+    
+    if (totalDist === 0) return coords[0];
+    
+    const targetDist = Math.max(0, Math.min(1, t)) * totalDist;
+    let currentDist = 0;
+    
+    for (let i = 0; i < coords.length - 1; i++) {
+      if (currentDist + dists[i] >= targetDist || i === coords.length - 2) {
+        const segmentT = dists[i] === 0 ? 0 : (targetDist - currentDist) / dists[i];
+        return {
+          x: coords[i].x + (coords[i+1].x - coords[i].x) * segmentT,
+          y: coords[i].y + (coords[i+1].y - coords[i].y) * segmentT
+        };
+      }
+      currentDist += dists[i];
+    }
+    return coords[coords.length - 1];
+  };
+
+  // Animations-Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    let animationFrameId;
+
+    const render = () => {
+      // 1. Physik / Interpolation aktualisieren
+      const targetInfluence = distance * rodCharge; // -1 bis 1
+      animState.current.influence += (targetInfluence - animState.current.influence) * 0.05;
+      
+      const currentInfluence = animState.current.influence;
+      const targetAngle = Math.abs(currentInfluence) * 0.7; // Max ~40 Grad (0.7 rad)
+      animState.current.angle += (targetAngle - animState.current.angle) * 0.1;
+      const angle = animState.current.angle;
+
+      // Elektronen bewegen entlang des Metalls
+      animState.current.electrons.forEach((electron, i) => {
+        const states = electronStates[i];
+        
+        if (typeof electron.currentT === 'undefined') electron.currentT = 0;
+        // Die Position des Elektrons nähert sich sanft dem Gesamteinfluss an
+        electron.currentT += (currentInfluence - electron.currentT) * 0.15;
+        
+        let pathCoords;
+        let pathT;
+
+        if (electron.currentT < 0) {
+          // Stab ist negativ -> Elektronen nach unten gedrückt (Pfad N zu D)
+          pathCoords = getRouteStates(states.N, states.D).map(st => getScreenCoord(st, angle));
+          pathT = -electron.currentT; // Wird positiv
+        } else {
+          // Stab ist positiv -> Elektronen nach oben gezogen (Pfad N zu U)
+          pathCoords = getRouteStates(states.N, states.U).map(st => getScreenCoord(st, angle));
+          pathT = electron.currentT;
+        }
+        
+        // Punkt auf den verbundenen Metall-Wegpunkten ermitteln
+        const pos = getPointAlongPath(pathCoords, pathT);
+        electron.x = pos.x;
+        electron.y = pos.y;
+      });
+
+      // 2. Zeichnen
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Hintergrund / Gehäuse
+      drawElectroscopeHousing(ctx);
+
+      // Nähernder Stab
+      drawRod(ctx, distance, rodCharge);
+
+      // Metallische Teile des Elektroskops
+      drawElectroscopeMetal(ctx, angle);
+
+      // Ladungen zeichnen (Protonen fest, Elektronen beweglich)
+      drawCharges(ctx, angle);
+
+      animationFrameId = requestAnimationFrame(render);
+    };
+
+    render();
+
+    return () => {
+      cancelAnimationFrame(animationFrameId);
+    };
+  }, [distance, rodCharge]);
+
+  const drawElectroscopeHousing = (ctx) => {
+    // Basis
+    ctx.fillStyle = '#64748B'; // Slate-500
+    ctx.fillRect(200, 420, 100, 60);
+    ctx.fillStyle = '#475569'; // Slate-600
+    ctx.fillRect(210, 400, 80, 20);
+    
+    // Glasring
+    ctx.beginPath();
+    ctx.arc(250, 260, 140, 0, Math.PI * 2);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.2)';
+    ctx.fill();
+
+    // Isolator oben (Plastik/Gummi)
+    ctx.fillStyle = '#D97743'; // Orange-Braun
+    ctx.fillRect(235, 115, 30, 15);
+  };
+
+  const drawElectroscopeMetal = (ctx, angle) => {
+    ctx.strokeStyle = '#94A3B8'; // Metallic gray
+    ctx.lineCap = 'round';
+
+    // Kopf (Scheibe)
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(200, 110);
+    ctx.lineTo(300, 110);
+    ctx.stroke();
+
+    // Zentraler Stab
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(250, 110);
+    ctx.lineTo(250, 370);
+    ctx.stroke();
+
+    // Beweglicher Zeiger
+    ctx.save();
+    ctx.translate(250, 240); // Pivot point
+    ctx.rotate(-angle); // Rotiere gegen den Uhrzeigersinn (damit er nach rechts ausschlägt)
+    
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, -70); // Oberer Teil
+    ctx.lineTo(0, 130); // Unterer Teil
+    ctx.stroke();
+
+    // Aufhängung (Pivot)
+    ctx.beginPath();
+    ctx.arc(0, 0, 4, 0, Math.PI*2);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  };
+
+  const drawRod = (ctx, dist, charge) => {
+    // Die maximale Annäherung wurde nochmals verringert, für ca. 1 cm Spalt
+    // Bei dist = 1 ist rodBottomY = 55. Mit Radius 20 ist die unterste Kante bei y=75.
+    // Das Elektroskop beginnt bei y=110. So bleibt ein deutlicher Abstand!
+    const rodBottomY = -15 + dist * 70;
+    const rodTopY = rodBottomY - 150;
+
+    // Aura für geladene Stäbe
+    if (charge !== 0) {
+      ctx.shadowBlur = 20;
+      ctx.shadowColor = charge === 1 ? '#EF4444' : '#3B82F6';
+    }
+
+    ctx.fillStyle = charge === 1 ? '#FCA5A5' : charge === -1 ? '#93C5FD' : '#D1D5DB';
+    ctx.fillRect(230, rodTopY, 40, 150);
+    
+    // Abrunden des Stabes
+    ctx.beginPath();
+    ctx.arc(250, rodBottomY, 20, 0, Math.PI);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+
+    // Ladungen auf dem Stab
+    if (charge !== 0) {
+      ctx.fillStyle = charge === 1 ? '#991B1B' : '#1E3A8A';
+      ctx.font = 'bold 24px Arial';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for(let i=0; i<4; i++) {
+        ctx.fillText(charge === 1 ? '+' : '-', 250, rodBottomY - 20 - i*30);
+      }
+    }
+  };
+
+  const drawCharges = (ctx, angle) => {
+    // Zeichne zuerst die festen Protonen (Atomrümpfe) an den Neutral-Positionen
+    electronStates.forEach(state => {
+      const pos = getScreenCoord(state.N, angle);
+      drawChargeCircle(ctx, pos.x, pos.y, '+');
+    });
+
+    // Zeichne dann die beweglichen Elektronen
+    animState.current.electrons.forEach(pos => {
+      drawChargeCircle(ctx, pos.x, pos.y, '-');
+    });
+  };
+
+  const drawChargeCircle = (ctx, x, y, type) => {
+    const isProton = type === '+';
+    ctx.beginPath();
+    ctx.arc(x, y, isProton ? 7 : 5, 0, Math.PI*2);
+    
+    ctx.fillStyle = isProton ? '#FEE2E2' : '#DBEAFE';
+    ctx.fill();
+    
+    ctx.strokeStyle = isProton ? '#EF4444' : '#3B82F6';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = isProton ? '#B91C1C' : '#1D4ED8';
+    ctx.font = 'bold 10px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // Leichte optische Korrektur für Plus/Minus Symbole
+    ctx.fillText(type, x, y + (isProton ? 1 : 0)); 
+  };
+
+  // Erklärungstexte
+  const getExplanation = () => {
+    if (distance < 0.1) {
+      return (
+        <div>
+          Das Elektroskop ist elektrisch neutral. Die frei beweglichen Elektronen sind gleichmäßig verteilt und gleichen die positiven Atomrümpfe vollständig aus. Es liegt keine Ladungstrennung vor, daher wirkt keine Kraft auf den Zeiger und er hängt senkrecht nach unten.
+        </div>
+      );
+    }
+    
+    if (rodCharge === 1) {
+      return (
+        <div>
+          <p>Wird ein <strong>positiv</strong> geladener Stab in die Nähe des Elektroskops gebracht, werden die frei beweglichen Elektronen im Elektroskop von ihm angezogen. Dadurch verschieben sich die Elektronen in den oberen Teil des Elektroskops, also zum Teller.</p>
+          <p className="mt-2 font-semibold">Es entsteht eine Ladungstrennung:</p>
+          <ul className="list-disc list-inside mt-1 ml-2">
+            <li>oben (am Teller): Elektronenüberschuss &rarr; negativ</li>
+            <li>unten (Stab und Zeiger): Elektronenmangel &rarr; positiv</li>
+          </ul>
+          <p className="mt-2">Da der untere Stab und der Zeiger nun beide positiv geladen sind, stoßen sie sich ab, wodurch der Zeiger ausschlägt.</p>
+        </div>
+      );
+    } else if (rodCharge === -1) {
+      return (
+        <div>
+          <p>Wird ein <strong>negativ</strong> geladener Stab in die Nähe des Elektroskops gebracht, werden die frei beweglichen Elektronen im Elektroskop von ihm abgestoßen. Dadurch verschieben sich die Elektronen in den unteren Teil des Elektroskops, also in den Stab und den Zeiger.</p>
+          <p className="mt-2 font-semibold">Es entsteht eine Ladungstrennung:</p>
+          <ul className="list-disc list-inside mt-1 ml-2">
+            <li>oben (am Teller): Elektronenmangel &rarr; positiv</li>
+            <li>unten (Stab und Zeiger): Elektronenüberschuss &rarr; negativ</li>
+          </ul>
+          <p className="mt-2">Da der untere Stab und der Zeiger nun beide negativ geladen sind, stoßen sie sich ab, wodurch der Zeiger ausschlägt.</p>
+        </div>
+      );
+    } else {
+      return (
+        <div>
+          Der angenäherte Stab ist ungeladen (neutral). Er übt keine Kraft auf die Elektronen im Elektroskop aus, es findet keine Ladungstrennung statt.
+        </div>
+      );
+    }
+  };
+
+  return (
+    <div className="flex flex-col md:flex-row w-full max-w-5xl mx-auto bg-slate-50 min-h-[600px] rounded-xl shadow-lg overflow-hidden border border-slate-200 font-sans">
+      
+      {/* Linke Seite: Canvas */}
+      <div className="relative bg-white flex-shrink-0 flex items-center justify-center p-4 border-b md:border-b-0 md:border-r border-slate-200">
+        <canvas 
+          ref={canvasRef} 
+          width={500} 
+          height={500} 
+          className="max-w-full h-auto bg-white"
+        />
+      </div>
+
+      {/* Rechte Seite: Controls & Info */}
+      <div className="flex flex-col flex-grow p-6 md:p-8 space-y-6">
+        
+        <div>
+          <h2 className="text-2xl font-bold text-slate-800 mb-2">Elektrische Influenz</h2>
+          <p className="text-slate-600 text-sm">
+            Beobachte, wie sich die freien Elektronen im Metall bei Annäherung einer Ladung verschieben.
+          </p>
+        </div>
+
+        <div className="space-y-4 bg-white p-5 rounded-xl border border-slate-100 shadow-sm">
+          {/* Ladung des Stabes */}
+          <div className="space-y-2">
+            <label className="block text-sm font-semibold text-slate-700">Ladung des Stabes</label>
+            <div className="flex space-x-2">
+              <button 
+                onClick={() => setRodCharge(1)}
+                className={`flex-1 py-2 px-4 rounded-lg font-medium transition-colors ${rodCharge === 1 ? 'bg-red-100 text-red-700 border-2 border-red-300' : 'bg-slate-100 text-slate-600 border-2 border-transparent hover:bg-slate-200'}`}
+              >
+                Positiv (+)
+              </button>
+              <button 
+                onClick={() => setRodCharge(0)}
+                className={`flex-1 py-2 px-4 rounded-lg font-medium transition-colors ${rodCharge === 0 ? 'bg-slate-200 text-slate-800 border-2 border-slate-400' : 'bg-slate-100 text-slate-600 border-2 border-transparent hover:bg-slate-200'}`}
+              >
+                Neutral
+              </button>
+              <button 
+                onClick={() => setRodCharge(-1)}
+                className={`flex-1 py-2 px-4 rounded-lg font-medium transition-colors ${rodCharge === -1 ? 'bg-blue-100 text-blue-700 border-2 border-blue-300' : 'bg-slate-100 text-slate-600 border-2 border-transparent hover:bg-slate-200'}`}
+              >
+                Negativ (-)
+              </button>
+            </div>
+          </div>
+
+          {/* Entfernung */}
+          <div className="space-y-2 pt-2">
+            <div className="flex justify-between">
+              <label className="block text-sm font-semibold text-slate-700">Annäherung</label>
+              <span className="text-sm text-slate-500">{Math.round(distance * 100)}%</span>
+            </div>
+            <input 
+              type="range" 
+              min="0" max="1" step="0.01" 
+              value={distance}
+              onChange={(e) => setDistance(parseFloat(e.target.value))}
+              className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+            />
+            <div className="flex justify-between text-xs text-slate-400 px-1">
+              <span>Weit entfernt</span>
+              <span>Nah dran</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Erklärung Box */}
+        <div className="bg-blue-50/50 border border-blue-100 rounded-xl p-5 text-slate-700 text-sm leading-relaxed min-h-[120px]">
+          {getExplanation()}
+        </div>
+
+        {/* Legende */}
+        <div className="flex gap-4 pt-4 mt-auto border-t border-slate-100">
+          <div className="flex items-center text-xs text-slate-600">
+            <div className="w-4 h-4 rounded-full bg-red-100 border border-red-500 text-red-700 flex items-center justify-center font-bold mr-2">+</div>
+            Feste Atomrümpfe
+          </div>
+          <div className="flex items-center text-xs text-slate-600">
+            <div className="w-3 h-3 rounded-full bg-blue-100 border border-blue-500 text-blue-700 flex items-center justify-center font-bold mr-2 text-[8px]">-</div>
+            Freie Elektronen
+          </div>
+        </div>
+
+      </div>
+    </div>
+  );
+};
+
+export default InfluenzSimulation;
